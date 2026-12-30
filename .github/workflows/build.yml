@@ -14,6 +14,10 @@ on:
       environment:
         description: Deployment environment to run under
         type: string
+      ref:
+        description: Git ref or tag to check out
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       build-type:
@@ -93,6 +97,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.ref || '' }}
           submodules: true
 
       - name: Setup dependencies

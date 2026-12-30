@@ -1,0 +1,235 @@
+name: Upstream Rebase
+
+on:
+  schedule:
+    - cron: "30 0 * * 0"
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: "Upstream release tag or ref (blank = latest non-prerelease release)"
+        type: string
+        required: false
+        default: ""
+      dry_run:
+        description: "Rebase and Nix-build verify without pushing patch or tags"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  issues: write
+  id-token: write
+  packages: write
+
+jobs:
+  rebase:
+    name: upstream rebase
+    runs-on: ubuntu-latest
+    outputs:
+      release_tag: ${{ steps.push.outputs.release_tag }}
+    steps:
+      - name: checkout patch
+        uses: actions/checkout@v7
+        with:
+          ref: patch
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: rebase onto upstream
+        id: rebase
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_REF: ${{ inputs.target_ref }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "https://github.com/PrismLauncher/PrismLauncher.git"
+          git fetch upstream --tags --prune
+
+          if [ -n "$TARGET_REF" ]; then
+            target_tag="$TARGET_REF"
+          else
+            target_tag="$(gh api repos/PrismLauncher/PrismLauncher/releases?per_page=20 --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // empty')"
+          fi
+
+          if [ -z "$target_tag" ]; then
+            echo "::error::Failed to resolve upstream release tag"
+            exit 1
+          fi
+
+          target_sha="$(git rev-parse "${target_tag}^{commit}")"
+
+          if git rev-parse --verify --quiet "refs/tags/base-px^{commit}" >/dev/null; then
+            old_base="$(git rev-parse "refs/tags/base-px^{commit}")"
+          else
+            old_base=""
+            while IFS= read -r t; do
+              case "$t" in
+                *-px) continue ;;
+                *)
+                  old_base="$(git rev-parse "${t}^{commit}")"
+                  break
+                  ;;
+              esac
+            done < <(git tag --merged HEAD --sort=-creatordate)
+          fi
+
+          if [ -z "$old_base" ]; then
+            echo "::error::Could not determine current upstream base commit (missing base-px tag)"
+            exit 1
+          fi
+
+          head_before="$(git rev-parse HEAD)"
+          release_tag="${target_tag}-px"
+
+          {
+            echo "target_tag=$target_tag"
+            echo "target_sha=$target_sha"
+            echo "old_base=$old_base"
+            echo "release_tag=$release_tag"
+            echo "head_before=$head_before"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$old_base" = "$target_sha" ] && [ "$(git rev-parse --verify --quiet "refs/tags/${release_tag}^{commit}" || true)" = "$head_before" ]; then
+            echo "Already based on $target_tag ($target_sha) with tag $release_tag"
+            echo "status=skipped" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          patch_count="$(git rev-list --count "${old_base}..${head_before}")"
+          if [ "$patch_count" -eq 0 ]; then
+            echo "::error::Empty patch range ${old_base}..${head_before}"
+            exit 1
+          fi
+
+          echo "Rebasing $patch_count patch commits (${old_base:0:9}..${head_before:0:9}) onto $target_tag (${target_sha:0:9})"
+          if git rebase --onto "$target_sha" "$old_base" 2>&1 | tee /tmp/rebase.log; then
+            echo "status=rebased" >> "$GITHUB_OUTPUT"
+          else
+            conflicted="$(git diff --name-only --diff-filter=U | paste -sd ', ' - || true)"
+            git rebase --abort || true
+            {
+              echo "status=conflict"
+              echo "conflicted=$conflicted"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: setup nix
+        if: steps.rebase.outputs.status == 'rebased'
+        uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ github.token }}
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+            accept-flake-config = true
+
+      - name: verify nix build
+        id: nix_build
+        if: steps.rebase.outputs.status == 'rebased'
+        run: |
+          set -euo pipefail
+          set +e
+          nix build --no-link --accept-flake-config --print-build-logs .#prismlauncher > /tmp/nix-build.log 2>&1
+          rc=$?
+          set -e
+          tail -n 60 /tmp/nix-build.log
+          if [ "$rc" -eq 0 ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: push rebased patch and tags
+        id: push
+        if: steps.rebase.outputs.status == 'rebased' && steps.nix_build.outputs.ok == 'true' && inputs.dry_run != true
+        env:
+          TARGET_SHA: ${{ steps.rebase.outputs.target_sha }}
+          RELEASE_TAG: ${{ steps.rebase.outputs.release_tag }}
+          HEAD_BEFORE: ${{ steps.rebase.outputs.head_before }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git tag -f base-px "$TARGET_SHA"
+          git tag -a -f "$RELEASE_TAG" -m "PrismLauncher $RELEASE_TAG" HEAD
+          git push --force-with-lease="refs/heads/patch:${HEAD_BEFORE}" origin "HEAD:refs/heads/patch"
+          git push --force origin "refs/tags/base-px:refs/tags/base-px"
+          git push --force origin "refs/tags/${RELEASE_TAG}:refs/tags/${RELEASE_TAG}"
+          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+          issue_num="$(gh issue list --state open --label rebase-conflict --json number --jq '.[0].number // empty')"
+          if [ -n "$issue_num" ]; then
+            gh issue close "$issue_num" --comment "Resolved cleanly by automated rebase onto \`${{ steps.rebase.outputs.target_tag }}\` (\`${RELEASE_TAG}\`)."
+          fi
+
+      - name: report conflict or build failure
+        if: steps.rebase.outputs.status == 'conflict' || (steps.rebase.outputs.status == 'rebased' && steps.nix_build.outputs.ok == 'false')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET_TAG: ${{ steps.rebase.outputs.target_tag }}
+          OLD_BASE: ${{ steps.rebase.outputs.old_base }}
+          STATUS: ${{ steps.rebase.outputs.status }}
+          CONFLICTED: ${{ steps.rebase.outputs.conflicted }}
+        run: |
+          set -euo pipefail
+          gh label create rebase-conflict --color D93F0B --description "Upstream rebase or Nix build failure" --force >/dev/null
+          if [ "$STATUS" = "conflict" ]; then
+            summary="Git rebase conflict on \`${CONFLICTED:-unknown files}\`"
+            detail="$(tail -n 40 /tmp/rebase.log || true)"
+          else
+            summary="Rebased cleanly onto \`${TARGET_TAG}\`, but \`nix build .#prismlauncher\` failed"
+            detail="$(tail -n 60 /tmp/nix-build.log || true)"
+          fi
+
+          body_file="$(mktemp)"
+          sed 's/^  //' > "$body_file" <<EOF
+            Automated upstream rebase onto **${TARGET_TAG}** halted; \`patch\` was left untouched.
+
+            - **Failure:** ${summary}
+            - **Current base (\`base-px\`):** \`${OLD_BASE}\`
+            - **Run:** ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+
+            ### Manual recovery
+            \`\`\`bash
+            git checkout patch
+            git fetch upstream --tags
+            git rebase --onto ${TARGET_TAG} ${OLD_BASE} patch
+            \`\`\`
+
+            <details><summary>Log tail</summary>
+
+            \`\`\`
+            ${detail}
+            \`\`\`
+            </details>
+          EOF
+
+          issue_num="$(gh issue list --state open --label rebase-conflict --json number --jq '.[0].number // empty')"
+          title="Upstream rebase blocked at ${TARGET_TAG}"
+          if [ -n "$issue_num" ]; then
+            gh issue edit "$issue_num" --title "$title" --body-file "$body_file"
+          else
+            gh issue create --title "$title" --label rebase-conflict --body-file "$body_file"
+          fi
+          rm -f "$body_file"
+          exit 1
+
+  release:
+    name: build & publish release
+    needs: rebase
+    if: needs.rebase.outputs.release_tag != '' && inputs.dry_run != true
+    permissions:
+      contents: write
+      id-token: write
+      packages: write
+    uses: ./.github/workflows/release.yml
+    with:
+      version: ${{ needs.rebase.outputs.release_tag }}
+    secrets: inherit

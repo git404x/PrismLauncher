@@ -10,6 +10,12 @@ on:
         description: "Release version or tag name (e.g. 11.1.1-px)"
         type: string
         required: false
+  workflow_call:
+    inputs:
+      version:
+        description: "Release tag name to build and publish"
+        type: string
+        required: true
 
 permissions: {}
 
@@ -26,6 +32,7 @@ jobs:
     with:
       build-type: Release
       environment: Release
+      ref: ${{ inputs.version || '' }}
     secrets: inherit
 
   create_release:
@@ -39,6 +46,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
         with:
+          ref: ${{ inputs.version || '' }}
           submodules: "true"
           path: "PrismLauncher-source"
       - name: Download artifacts
