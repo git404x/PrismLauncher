@@ -99,6 +99,8 @@
 #include <QStandardPaths>
 #include <QWindow>
 
+#include "java/JavaPerformance.h"
+
 #ifdef Q_OS_LINUX
 #include "LibraryUtils.h"
 #endif
@@ -197,6 +199,8 @@ void MinecraftInstance::loadSpecificSettings()
     if (auto global_settings = globalSettings()) {
         m_settings->registerOverride(global_settings->getSetting("JavaPath"), locationOverride);
         m_settings->registerOverride(global_settings->getSetting("JvmArgs"), argsOverride);
+        m_settings->registerOverride(global_settings->getSetting("UseOptimizedJvmArgs"), argsOverride);
+        m_settings->registerOverride(global_settings->getSetting("GarbageCollectorPreset"), argsOverride);
         m_settings->registerOverride(global_settings->getSetting("IgnoreJavaCompatibility"), locationOverride);
 
         // special!
@@ -654,6 +658,10 @@ QStringList MinecraftInstance::javaArguments()
             args << QString("-XX:PermSize=%1m").arg(permgen);
         }
     }
+
+    const auto presetString = settings()->get("GarbageCollectorPreset").toString();
+    const auto preset = JavaPerformance::presetFromString(presetString);
+    args.append(JavaPerformance::getCompletePerformanceArgs(javaVersion, settings()->get("UseOptimizedJvmArgs").toBool(), preset));
 
     if (javaVersion.isModular() && shouldApplyOnlineFixes())
         // allow reflective access to java.net - required by the skin fix
